@@ -17,6 +17,8 @@ Or clone this repo and run:
 node /path/to/changesets-starter/bin/init.mjs --cwd /path/to/your-project
 ```
 
+Package manager: npm and pnpm are detected from the `packageManager` field or the lockfile. Scripts, the install of `@changesets/cli` (with `-w` at a pnpm workspace root) and the generated docs use that manager's commands. Other managers get npm commands and a warning. The target `package.json` keeps its indentation.
+
 What `init` does:
 
 1. Writes `.changeset/config.json` (including `privatePackages.version` so private packages bump)
