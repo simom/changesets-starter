@@ -27,6 +27,76 @@ const kitRoot = join(__dirname, "..");
 
 const CHANGESETS_CLI = "@changesets/cli";
 
+/**
+ * Commands per package manager. Templates are written with the npm spelling and
+ * rewritten for the detected manager (see applyPackageManager).
+ */
+const PACKAGE_MANAGERS = {
+	npm: {
+		lockfileRefresh: "npm install --package-lock-only",
+		runRelease: "npm run release",
+		execChangeset: "npx changeset",
+		addDev: () => ["install", "-D", CHANGESETS_CLI],
+	},
+	pnpm: {
+		lockfileRefresh: "pnpm install --lockfile-only",
+		runRelease: "pnpm run release",
+		execChangeset: "pnpm changeset",
+		// -w: allowed (and required) at the root of a pnpm workspace.
+		addDev: (cwd) =>
+			existsSync(join(cwd, "pnpm-workspace.yaml"))
+				? ["add", "-D", "-w", CHANGESETS_CLI]
+				: ["add", "-D", CHANGESETS_CLI],
+	},
+};
+
+/** @type {keyof typeof PACKAGE_MANAGERS} */
+let packageManager = "npm";
+
+/**
+ * npm or pnpm, from the "packageManager" field first, then from the lockfile.
+ * Other managers fall back to npm commands, with a warning.
+ * @param {string} cwd
+ * @param {object} pkg
+ */
+function detectPackageManager(cwd, pkg) {
+	const declared =
+		typeof pkg.packageManager === "string"
+			? pkg.packageManager.split("@")[0]
+			: null;
+	const fromLockfile = existsSync(join(cwd, "pnpm-lock.yaml"))
+		? "pnpm"
+		: existsSync(join(cwd, "package-lock.json"))
+			? "npm"
+			: existsSync(join(cwd, "yarn.lock"))
+				? "yarn"
+				: existsSync(join(cwd, "bun.lockb")) || existsSync(join(cwd, "bun.lock"))
+					? "bun"
+					: null;
+	const name = declared || fromLockfile || "npm";
+	if (name === "npm" || name === "pnpm") {
+		return name;
+	}
+	log(`${name} is not supported yet: writing npm commands, adjust them by hand`);
+	return "npm";
+}
+
+/**
+ * Rewrites the npm spellings used in templates for the detected package manager.
+ * @param {string} text
+ */
+function applyPackageManager(text) {
+	const npm = PACKAGE_MANAGERS.npm;
+	const pm = PACKAGE_MANAGERS[packageManager];
+	if (pm === npm) {
+		return text;
+	}
+	return text
+		.replaceAll(npm.lockfileRefresh, pm.lockfileRefresh)
+		.replaceAll(npm.runRelease, pm.runRelease)
+		.replaceAll(npm.execChangeset, pm.execChangeset);
+}
+
 function printHelp() {
 	console.log(`Usage: create-changesets [options]
 
@@ -135,11 +205,15 @@ function readTargetPackage(cwd, dryRun) {
 	if (!existsSync(pkgPath)) {
 		fail(`no package.json in ${cwd}`);
 	}
-	const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+	const raw = readFileSync(pkgPath, "utf8");
+	const pkg = JSON.parse(raw);
 	if (dryRun) {
 		log(`(dry-run) would read ${pkgPath}`);
 	}
-	return { pkg, pkgPath };
+	// Keep the project's own indentation when package.json is written back.
+	const indentMatch = raw.match(/^\{\s*\n([ \t]+)"/);
+	const indent = indentMatch ? indentMatch[1] : "\t";
+	return { pkg, pkgPath, indent };
 }
 
 /**
@@ -319,14 +393,18 @@ function buildReleaseDoc(cwd, profile, packageName) {
 			join(kitRoot, "templates", "release.md.single.md"),
 			"utf8",
 		);
-		return template.replaceAll("PACKAGE_NAME", packageName || "my-app");
+		return applyPackageManager(
+			template.replaceAll("PACKAGE_NAME", packageName || "my-app"),
+		);
 	}
 
 	const template = readFileSync(
 		join(kitRoot, "templates", "release.md.workspaces.md"),
 		"utf8",
 	);
-	return template.replace("PACKAGE_MAP_TABLE", buildPackageMapTable(cwd));
+	return applyPackageManager(
+		template.replace("PACKAGE_MAP_TABLE", buildPackageMapTable(cwd)),
+	);
 }
 
 /**
@@ -369,10 +447,8 @@ function buildAgentInstructionBody(cwd, profile, packageName) {
  * @param {string} packageName
  */
 function buildAgentBodies(cwd, profile, packageName) {
-	const instructionBody = buildAgentInstructionBody(
-		cwd,
-		profile,
-		packageName,
+	const instructionBody = applyPackageManager(
+		buildAgentInstructionBody(cwd, profile, packageName),
 	).trimEnd();
 	const ruleWrapper = readFileSync(
 		join(kitRoot, "templates", "cursor", "changesets.mdc"),
@@ -462,10 +538,11 @@ function ensureAgentsGuidance(cwd, dryRun) {
  * @param {string} sync
  */
 function buildReleaseScript(sync) {
+	const refresh = PACKAGE_MANAGERS[packageManager].lockfileRefresh;
 	if (sync === "none") {
-		return "changeset version && npm install --package-lock-only";
+		return `changeset version && ${refresh}`;
 	}
-	return "changeset version && node ./scripts/sync-version.mjs && npm install --package-lock-only";
+	return `changeset version && node ./scripts/sync-version.mjs && ${refresh}`;
 }
 
 /**
@@ -557,14 +634,16 @@ function ensureChangesetReadme(cwd, dryRun) {
  * @param {boolean} dryRun
  */
 function installChangesets(cwd, dryRun) {
+	const command = packageManager;
+	const commandArgs = PACKAGE_MANAGERS[packageManager].addDev(cwd);
 	if (dryRun) {
-		log(`(dry-run) would run npm install -D ${CHANGESETS_CLI}`);
+		log(`(dry-run) would run ${command} ${commandArgs.join(" ")}`);
 		return;
 	}
 	log(`installing ${CHANGESETS_CLI}…`);
 	const result = spawnSync(
-		"npm",
-		["install", "-D", CHANGESETS_CLI],
+		command,
+		commandArgs,
 		{
 			cwd,
 			stdio: "inherit",
@@ -572,7 +651,7 @@ function installChangesets(cwd, dryRun) {
 		},
 	);
 	if (result.status !== 0) {
-		fail(`npm install failed with exit code ${result.status}`);
+		fail(`${command} ${commandArgs[0]} failed with exit code ${result.status}`);
 	}
 }
 
@@ -591,7 +670,9 @@ function main() {
 
 	log(`target ${cwd}${dryRun ? " (dry-run)" : ""}`);
 
-	const { pkg, pkgPath } = readTargetPackage(cwd, dryRun);
+	const { pkg, pkgPath, indent } = readTargetPackage(cwd, dryRun);
+	packageManager = detectPackageManager(cwd, pkg);
+	log(`package manager ${packageManager}`);
 	const profile = resolveProfile(pkg, args.profile ? String(args.profile) : undefined);
 	log(`profile ${profile}`);
 
@@ -663,7 +744,7 @@ function main() {
 		log(`(dry-run) would update scripts in ${pkgPath}`);
 		log(`(dry-run) release → ${nextPkg.scripts.release}`);
 	} else {
-		writeFileSync(pkgPath, `${JSON.stringify(nextPkg, null, "\t")}\n`);
+		writeFileSync(pkgPath, `${JSON.stringify(nextPkg, null, indent)}\n`);
 		log(`updated ${pkgPath} scripts`);
 	}
 
@@ -675,7 +756,9 @@ function main() {
 
 	log("done");
 	if (!dryRun) {
-		log("next: add a .changeset/*.md for your change, then npm run release when ready");
+		log(
+			`next: add a .changeset/*.md for your change, then ${PACKAGE_MANAGERS[packageManager].runRelease} when ready`,
+		);
 	}
 }
 
